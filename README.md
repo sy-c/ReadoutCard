@@ -982,3 +982,42 @@ C-RORC concurrent channels
 On certain machines, initializing multiple C-RORC channels concurrently has led to hard lockups.
 The cause is unknown, but adding acpi=off to the Linux boot options fixed the issue.
 The issue has occurred on Dell R720 servers.
+
+
+Concurrency
+===================
+Parallel register access to a CRU through ReadoutCard (BAR2): summary of a measurement study.
+
+CRU b0:00.0, FW v3.17.0, Xeon Silver 4108, PCIe reads through the mmap'd BAR (`PdaBar`, no lock).
+
+**Correctness.** No wrong, torn or foreign value in about 10^9 reads and 3x10^7 writes from up to 16 threads or 2 processes. Plain reads and writes need no lock.
+One known limitation: read-modify-write (`modifyRegister`) is not atomic, two threads changing different bits of one register at the same moment lost 42-52 % of the updates (0 with a mutex). Not an issue in operation, since only one entity controls the card at a time and higher-level locks keep configuration away from readout start.
+
+Performance
+-------------------
+| Access pattern | Threads | Aggregate | Latency per access p50 / p99 |
+|---|---|---|---|
+| Read, one thread | 1 | 1.17 Macc/s | 0.83 us / 0.86 us |
+| Read, same register or same link | 2 .. 16 | 1.27 Macc/s (flat) | 1.5 us .. 10 us / 1.6 .. 39 us |
+| Read, different registers inside one link | 4 | 2.3 Macc/s | 1.5 us / 5.1 us |
+| Read, different links (or other BAR2 regions) | 2 / 4 / 8 / 12 | 2.1 / 4.6 / 6.1 / 6.1 Macc/s | 0.86 / 0.84 / 1.26 / 1.87 us; p99 0.9 .. 2.0 us |
+| Read, two processes on disjoint links | 2 x 4 | 6.1 Macc/s | same as threads |
+| Read, global mutex around each access | 2 .. 16 | 0.57 - 0.69 Macc/s | 0.9 .. 10 us / 27 .. 150 us |
+| Read, per-link mutex, 8 links | 8 | 6.0 Macc/s | 1.26 us / 1.45 us |
+| Write (posted), one thread | 1 | up to 2.7 M writes/s | 26 ns / 38 ns (CPU cost) |
+| Read right after a write to the same register | 1 | | 0.93 us / 1.0 us |
+| Write becomes visible to a read started on another core | 1 reader | | about 0.45 us after the store is issued (bracket: at most 1.3 us p50, 1.8 us p99) |
+| Read of other registers while one thread writes flat-out | 4 readers | 0.93 Macc/s (readers only) | 4.4 us / 4.4 us (5x slower) |
+
+Behaviour in one paragraph
+-------------------
+A BAR read stalls the CPU for about 0.83 us. The card overlaps reads to different link blocks (up to about 5x, ceiling 6.1 Macc/s = 164 ns per read, reached with about 8 threads),
+partly overlaps different registers of one link (about 2x) and does not overlap reads of the same register (1x, latency grows linearly with the number of threads).
+A global mutex is worse than no parallelism (0.6 vs 1.17 Macc/s, p99 up to 150 us); per-link locking keeps the full 5x. Writes are posted and cheap (tens of ns),
+but a flat-out write stream or many busy-pollers share the PCIe link and slow everyone's reads (5x for the write stream). Latency outliers of 0.5-3 ms
+(about 1 in 10^7 samples) appear in every configuration, including one thread; they are system noise, not locking.
+
+Recommendation
+-------------------
+Lock per link around whole SWT/SCA/IC sequences, nothing around single register accesses, and pause in polling loops. (Read-modify-write on shared control registers is not atomic, but operation never has two controllers at once.)
+Not tested: the firmware-triggering SC write path (SWT_WR, SCA, IC).
